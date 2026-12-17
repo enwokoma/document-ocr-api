@@ -13,12 +13,8 @@ from datetime import date, datetime
 from difflib import SequenceMatcher
 from typing import Any, Dict, Iterable, Optional
 
-import pdfplumber
-
-from src.core.ocr_engine import clean_text, get_document_engine, get_image_from_stream, improve_image_quality
-
-
-engine = get_document_engine()
+from src.core.ocr_engine import clean_text
+from src.document_ocr.proof_of_address import as_text, find_address, find_document_date, read_pages
 
 
 SUPPORTED_COUNTRIES = {"NGA"}
@@ -97,6 +93,9 @@ _DATE_VALUE = (
     r"|\d{1,2}[./-]\d{1,2}[./-]\d{2,4}"
 )
 
+# Dates printed on a bill that say nothing about when it was issued.
+_NOT_ISSUED = re.compile(r"\bDUE\b|\bEXPIR|\bNEXT\b|\bBIRTH\b|\bBEFORE\b|\bDISCONNECT")
+
 _LABELS = {
     "provider": ("provider", "biller"),
     "customer_name": ("customer name", "meter name", "business name", "account name"),
@@ -125,11 +124,17 @@ def extract_utility_bill_data(file_path_or_stream: Any, *, is_pdf: bool = False,
     if country_code not in SUPPORTED_COUNTRIES:
         return _error(f"Unsupported country code for utility bill extraction: {country_code}", country_code=country_code)
 
-    text = _extract_text(file_path_or_stream, is_pdf=is_pdf)
+    pages = read_pages(file_path_or_stream, is_pdf=is_pdf)
+    text = _normalize_ocr_text("\n".join(as_text(page) for page in pages))
     if not text:
         return _error("Could not extract text from document.", country_code=country_code)
 
-    parsed = parse_utility_bill_text(text, country_code=country_code)
+    parsed = parse_utility_bill_text(
+        text,
+        country_code=country_code,
+        address=next(filter(None, map(find_address, pages)), None),
+        document_date=next(filter(None, map(find_document_date, pages)), None),
+    )
     data = parsed.data
     success = bool(data.get("service_address")) and bool(data.get("document_date"))
     message = None if success else "Could not extract both utility bill address and receipt date."
@@ -142,8 +147,19 @@ def extract_utility_bill_data(file_path_or_stream: Any, *, is_pdf: bool = False,
     }
 
 
-def parse_utility_bill_text(text: str, *, country_code: str = "NGA", today: Optional[date] = None) -> ParsedUtilityBill:
-    """Parse utility bill fields from OCR or embedded PDF text."""
+def parse_utility_bill_text(
+    text: str,
+    *,
+    country_code: str = "NGA",
+    today: Optional[date] = None,
+    address: Optional[str] = None,
+    document_date: Optional[str] = None,
+) -> ParsedUtilityBill:
+    """Parse utility bill fields from OCR or embedded PDF text.
+
+    `address` and `document_date` are what the page's layout says, when it
+    was clear; they win over what the lines of text suggest.
+    """
     normalized_text = _normalize_ocr_text(text)
     lines = [_clean_line(line) for line in normalized_text.splitlines()]
     lines = [line for line in lines if line]
@@ -157,6 +173,11 @@ def parse_utility_bill_text(text: str, *, country_code: str = "NGA", today: Opti
 
     label_values = _collect_label_values(lines)
     _apply_label_values(data, label_values)
+    if address:
+        data["service_address"] = _clean_address(address)
+    if document_date:
+        data["document_date"] = document_date
+        data["document_date_label"] = "document_date"
     _apply_fallbacks(data, normalized_text, lines)
     _normalize_provider_fields(data, normalized_text)
     _normalize_amount_and_units(data)
@@ -172,33 +193,6 @@ def parse_utility_bill_text(text: str, *, country_code: str = "NGA", today: Opti
         data["reasons"].append("outside_recency_window")
 
     return ParsedUtilityBill(data=data, raw_text=normalized_text)
-
-
-def _extract_text(file_path_or_stream: Any, *, is_pdf: bool) -> str:
-    """Read embedded PDF text or run OCR for image uploads."""
-    if is_pdf:
-        text = _extract_pdf_text(file_path_or_stream)
-    else:
-        image = get_image_from_stream(file_path_or_stream)
-        text = _ocr_image(image) if image is not None else ""
-    return _normalize_ocr_text(text)
-
-
-def _extract_pdf_text(file_path_or_stream: Any) -> str:
-    """Extract text from the first pages of a PDF utility bill."""
-    try:
-        if hasattr(file_path_or_stream, "seek"):
-            file_path_or_stream.seek(0)
-        with pdfplumber.open(file_path_or_stream) as pdf:
-            return "\n".join((page.extract_text() or "") for page in pdf.pages[:3])
-    except Exception:
-        return ""
-
-
-def _ocr_image(image: Any) -> str:
-    """Run the shared OCR engine and group text boxes into readable lines."""
-    boxes = engine.read_text_from_image(improve_image_quality(image))
-    return engine.group_boxes_into_lines(boxes)
 
 
 def _normalize_ocr_text(text: str) -> str:
@@ -317,7 +311,6 @@ def _apply_fallbacks(data: Dict[str, Any], text: str, lines: list[str]) -> None:
 
 def _find_address_from_lines(lines: list[str]) -> Optional[str]:
     """Find likely service-address text when OCR separates label and value."""
-    address_words = r"(STREET|ESTATE|ROAD|CLOSE|AVENUE|ZONE|PLOT|PLT|LUGBE|KUBWA|LAGOS|ABUJA|LOKOGOMA)"
     for idx, line in enumerate(lines):
         upper = line.upper()
         if "ADDRESS" not in upper:
@@ -333,9 +326,6 @@ def _find_address_from_lines(lines: list[str]) -> Optional[str]:
         if address:
             return address
 
-    for line in lines:
-        if re.search(address_words, line, flags=re.IGNORECASE) and re.search(r"\d", line):
-            return _clean_address(line)
     return None
 
 
@@ -363,7 +353,9 @@ def _clean_address(value: str) -> str:
     value = value.replace("\uff0c", ",")
     value = re.sub(r"\.{2,}", " ", value)
     value = re.sub(r"\b(PLT|PLOT)(\d+)", r"\1 \2", value)
-    value = re.sub(r"(\d)([A-Z])", r"\1 \2", value)
+    # Words glued to a number are separated; "14B" and "4TH" stay whole.
+    value = re.sub(r"(\d(?:ST|ND|RD|TH))(?=AVENUE|STREET|ROAD|CLOSE|CRESCENT)", r"\1 ", value)
+    value = re.sub(r"(\d)(?!(?:ST|ND|RD|TH)\b)([A-Z]{3,})", r"\1 \2", value)
     value = re.sub(r"^([A-Z]+)\s+(PLT|PLOT)\s+(\d+)\s+(.+)$", r"\2 \3 \4 \1", value)
     value = _split_known_address_tokens(value)
     value = re.sub(r"\s*,\s*", ", ", value)
@@ -568,15 +560,17 @@ def _find_best_date(text: str) -> Optional[str]:
             return parsed
     for line in (text or "").splitlines():
         upper = line.upper()
+        if _NOT_ISSUED.search(upper):
+            continue
         if "DATE" in upper or any(month in upper for month in _MONTHS):
             parsed = _parse_date_to_iso(line)
             if parsed:
                 return parsed
-    for match in re.finditer(_DATE_VALUE, text, flags=re.IGNORECASE):
-        parsed = _parse_date_to_iso(match.group(0))
-        if parsed:
-            return parsed
-    return None
+    # Nothing says which date is which: take the oldest, so a document is never
+    # called newer than it might be.
+    remaining = "\n".join(line for line in (text or "").splitlines() if not _NOT_ISSUED.search(line.upper()))
+    parsed_dates = (_parse_date_to_iso(match.group(0)) for match in re.finditer(_DATE_VALUE, remaining, flags=re.IGNORECASE))
+    return min(filter(None, parsed_dates), default=None)
 
 
 def _parse_date_to_iso(raw: str) -> Optional[str]:
