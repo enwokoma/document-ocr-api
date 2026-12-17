@@ -1,42 +1,34 @@
 """Bank statement extraction.
 
-The extractor reads PDF text when available and falls back to OCR for image
-uploads. It then applies conservative regular expressions for common statement
+The extractor reads PDF text when available and falls back to OCR for images
+and scanned PDFs. The customer's address and the statement date come from the
+page layout (`proof_of_address`). For the remaining fields it applies conservative regular expressions for common statement
 fields. Bank-specific rules can be added here as more sample layouts are known.
 """
 
 import re
 
-import pdfplumber
-
-from src.core.ocr_engine import get_document_engine, get_image_from_stream, improve_image_quality, clean_text
-
-engine = get_document_engine()
+from src.core.ocr_engine import clean_text
+from src.document_ocr.proof_of_address import as_text, find_address, find_document_date, read_pages
 
 
 def extract_bank_statement_data(file_path_or_stream, is_pdf=True):
     """Extract high-level account and period fields from a statement file."""
-    text = ""
-    if is_pdf:
-        try:
-            # Most summary information is usually on the first few pages, and
-            # limiting the page count keeps large PDFs from slowing requests.
-            with pdfplumber.open(file_path_or_stream) as pdf:
-                for page in pdf.pages[:3]:
-                    text += (page.extract_text() or "") + "\n"
-        except Exception:
-            pass
-    else:
-        image = get_image_from_stream(file_path_or_stream)
-        if image is not None:
-            # Image statements need OCR first, then the same regex pass as PDFs.
-            boxes = engine.read_text_from_image(improve_image_quality(image))
-            text = engine.group_boxes_into_lines(boxes)
+    pages = read_pages(file_path_or_stream, is_pdf=is_pdf)
+    text = "\n".join(as_text(page) for page in pages)
 
     if not text:
         return {"success": False, "message": "Could not extract text from document."}
 
     results = _extract_bank_statement_fields(text)
+    # The layouts known by name are read by their own rules first.
+    if "address" not in results:
+        address = next(filter(None, map(find_address, pages)), None)
+        if address:
+            results["address"] = address
+    statement_date = next(filter(None, map(find_document_date, pages)), None)
+    if statement_date:
+        results["statement_date"] = statement_date
     return {
         "success": True,
         "document_type": "BANK_STATEMENT",

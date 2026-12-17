@@ -8,11 +8,11 @@ The codebase is organized so new document types and country-specific rules can b
 
 - Passport MRZ extraction with TD3 validation and image-quality checks.
 - Nigerian NIN card and slip parsing with normalized response fields.
-- Bank statement summary extraction from PDFs and images.
-- Utility bill and payment receipt extraction with address, receipt date, and month-age calculation.
+- Bank statement summary extraction from PDFs (scanned ones too) and images, including the customer's address and the statement date.
+- Utility bill and payment receipt extraction from PDFs (scanned ones too) and images, with address, receipt date, and month-age calculation.
 - Optional webhook forwarding to up to three configured targets.
 - Swagger UI at `/api-docs`.
-- HMAC request-signing utilities for production authentication.
+- HMAC-signed requests, enforced on every document endpoint.
 - OCR backend abstraction with RapidOCR first and optional EasyOCR fallback.
 - Business-document classification, jurisdiction detection, typed identifiers, field-level confidence/evidence, conflict reporting, and generic fallback extraction.
 - One shared file-or-URL input layer for every OCR endpoint, with bounded retrieval and SSRF defenses.
@@ -121,6 +121,20 @@ python app.py
 ```
 
 The API runs on `http://localhost:5005`.
+
+### Container
+
+```bash
+docker build -t document-ocr-api .
+docker run --rm -p 127.0.0.1:5005:5005 --memory 640m --read-only --tmpfs /tmp \
+  -e OCR_SECRET_KEY="$(openssl rand -hex 32)" document-ocr-api
+```
+
+The image runs as a non-root user, loads the models at startup, reads one document at a time and has URL input off (`DOCUMENT_URL_ENABLED=1` turns it on). In a load test with 12- and 48-megapixel photos it peaked at about 500 MB.
+
+## Proof of address
+
+`/api/utility-bill` and `/api/bank-statement` read the address and date from the page layout (`src/document_ocr/proof_of_address.py`): the value beside or under a label, or the block under the customer's name. They leave a field out rather than guess: an issuer's own address, a due date or two possible customers are never returned. Neither endpoint checks whether a document is genuine.
 
 For development on Flask's conventional port `5000`, use reload mode so application changes are picked up:
 
@@ -385,7 +399,7 @@ X-Timestamp: current Unix timestamp
 X-Signature: HMAC_SHA256(OCR_SECRET_KEY, "{timestamp}.{path}")
 ```
 
-Authentication is currently bypassed in code while OCR behavior is being developed. Re-enable it before exposing the API publicly.
+Unsigned, expired or wrongly signed requests get `401`. While `OCR_SECRET_KEY` is missing or still a sample value, document endpoints answer `503`. For local development only, `OCR_AUTH_DISABLED=1` accepts unsigned requests.
 
 ## Extending The API
 
@@ -502,7 +516,7 @@ Tests cover route behavior, parser rules, country profiles, page-aware text extr
 - URL ingestion expands the service's outbound-network surface. Keep the public-address checks enabled, consider a strict `DOCUMENT_URL_ALLOWED_HOSTS` allowlist, restrict egress at the infrastructure layer, and apply rate/concurrency limits.
 - Business-document responses intentionally contain raw OCR text and evidence; treat them as sensitive and do not log them.
 - Use a strong `OCR_SECRET_KEY` before production deployment.
-- Re-enable HMAC verification before public exposure.
+- Never set `OCR_AUTH_DISABLED=1` on a server.
 - Put rate limiting and upload-size limits at the reverse proxy or gateway layer.
 - Webhook logs redact common sensitive headers.
 

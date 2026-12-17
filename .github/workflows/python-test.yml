@@ -68,3 +68,36 @@ jobs:
         pip install -r requirements.txt
         python -c "from app import app; assert app is not None"
 
+  container:
+    runs-on: ubuntu-latest
+    needs: test
+
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Build the image
+      run: docker build -t document-ocr-api .
+
+    - name: Start it as it is deployed and read a document
+      run: |
+        set -euo pipefail
+        secret=$(openssl rand -hex 32)
+        docker run -d --name ocr -p 127.0.0.1:5005:5005 --memory 512m --memory-swap 512m \
+          --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+          -e OCR_SECRET_KEY="$secret" document-ocr-api
+        for i in $(seq 1 30); do curl -sf http://127.0.0.1:5005/ > /dev/null && break; sleep 1; done
+        docker exec -i ocr python - > bill.png <<'PY'
+        import sys
+        from PIL import Image, ImageDraw, ImageFont
+        page = Image.new("RGB", (1240, 800), "white")
+        draw, font = ImageDraw.Draw(page), ImageFont.load_default(size=28)
+        draw.text((80, 200), "Service Address: 5 Example Way, Yaba, Lagos", font=font, fill="black")
+        draw.text((80, 260), "Bill Date: 28/11/2026", font=font, fill="black")
+        page.save(sys.stdout.buffer, "PNG")
+        PY
+        test "$(curl -s -o /dev/null -w '%{http_code}' -F file=@bill.png http://127.0.0.1:5005/api/utility-bill)" = 401
+        stamp=$(date +%s)
+        signature=$(printf '%s./api/utility-bill' "$stamp" | openssl dgst -sha256 -hmac "$secret" -hex | awk '{print $NF}')
+        curl -sf -H "X-Timestamp: $stamp" -H "X-Signature: $signature" -F file=@bill.png \
+          http://127.0.0.1:5005/api/utility-bill | tee result.json
+        jq -e '.success and .data.document_date == "2026-11-28"' result.json
