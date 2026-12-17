@@ -73,7 +73,7 @@ app.config["SWAGGER"] = {
     "description": (
         "A RESTful API for extracting structured data from identity, financial, utility, and business documents. "
         "Supports passport MRZ extraction, local identity documents, bank statements, and jurisdiction-aware company records. "
-        "HMAC route decorators are present, but enforcement must be enabled in src/core/auth.py before public deployment."
+        "Document endpoints require HMAC-signed requests unless OCR_AUTH_DISABLED=1 (local development only)."
     ),
 }
 Swagger(app, config=swagger_config)
