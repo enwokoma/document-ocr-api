@@ -7,6 +7,7 @@ can be tested and extended without running a web server.
 
 import json
 import logging
+import threading
 import time
 import uuid
 from functools import wraps
@@ -40,6 +41,9 @@ if _gunicorn_logger.handlers:
     logger.propagate = False
 
 
+_READING = threading.Lock()
+
+
 def require_document_source(*, allow_pdf: bool = True):
     """Inject one validated upload/URL source and close owned remote streams."""
 
@@ -50,7 +54,9 @@ def require_document_source(*, allow_pdf: bool = True):
                 source = resolve_document_source(request, allow_pdf=allow_pdf)
             except DocumentSourceError as exc:
                 return jsonify({"success": False, "message": exc.message}), _source_error_status(exc)
-            with source:
+            # One document at a time: each needs the memory of a decoded page plus
+            # the models' working space, and two at once finish no sooner.
+            with source, _READING:
                 return view(source, *args, **kwargs)
 
         return wrapped
@@ -402,7 +408,7 @@ def extract_business_document():
     jurisdiction_hint = get_optional_hint("jurisdiction")
     document_type_hint = get_optional_hint("document_type", uppercase=True)
     try:
-        with source:
+        with source, _READING:
             result = extract_business_document_data(
                 source.file,
                 country_code=country_hint,

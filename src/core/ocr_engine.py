@@ -11,8 +11,11 @@ import re
 import os
 import warnings
 import threading
-from dataclasses import dataclass, field
-from typing import Any, List, Optional, Sequence, Tuple, Dict
+from dataclasses import dataclass
+from io import BytesIO
+from typing import Any, List, Optional, Sequence
+
+from PIL import Image
 
 @dataclass
 class OCRBox:
@@ -71,7 +74,15 @@ class DocumentEngine:
             self._init_attempted = True
             try:
                 from rapidocr_onnxruntime import RapidOCR
-                self.engine = RapidOCR()
+                # Left alone, ONNX Runtime starts a thread per core of the host,
+                # which in a CPU-limited container makes them fight for time.
+                threads = _positive_int("OCR_THREADS")
+                options = {"intra_op_num_threads": threads, "inter_op_num_threads": 1} if threads else {}
+                # Memory follows the size of the page read; 2000 is the library's own cap.
+                max_side = _positive_int("OCR_MAX_SIDE")
+                if max_side:
+                    options["max_side_len"] = max_side
+                self.engine = RapidOCR(**options)
                 self.backend = "rapidocr_onnxruntime"
                 return True
             except ImportError:
@@ -193,11 +204,43 @@ class DocumentEngine:
 
         return "\n".join(lines)
 
+
+# Room for the largest phone photos; anything bigger is refused undecoded.
+MAX_IMAGE_PIXELS = 120_000_000
+# Long side, in pixels, at which a page of text reads as well as it ever will.
+_ENOUGH_PIXELS = 2000
+_REDUCED_MODES = ((8, cv2.IMREAD_REDUCED_COLOR_8), (4, cv2.IMREAD_REDUCED_COLOR_4), (2, cv2.IMREAD_REDUCED_COLOR_2))
+
+
+def _positive_int(name: str) -> Optional[int]:
+    """Read an optional positive integer setting."""
+    value = os.getenv(name, "").strip()
+    return int(value) if value.isdigit() and int(value) > 0 else None
+
+
 def get_image_from_stream(file_stream):
-    """Decode a Flask upload stream into an OpenCV BGR image."""
-    file_bytes = np.frombuffer(file_stream.read(), np.uint8)
-    image = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
-    return image
+    """Decode a Flask upload stream into an OpenCV BGR image.
+
+    A 48-megapixel phone photo needs about 150 MB at full size and reads no
+    better for it, so large images are decoded at a half, quarter or eighth.
+    """
+    data = file_stream.read()
+    try:
+        # Reads the header only: the pixels are not decoded here.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(data)) as probe:
+                width, height = probe.size
+    except (Image.DecompressionBombError, OSError, TypeError, ValueError):
+        return None
+    if width * height > MAX_IMAGE_PIXELS:
+        return None
+    mode = cv2.IMREAD_COLOR
+    for fraction, reduced in _REDUCED_MODES:
+        if max(width, height) >= fraction * _ENOUGH_PIXELS:
+            mode = reduced
+            break
+    return cv2.imdecode(np.frombuffer(data, np.uint8), mode)
 
 def improve_image_quality(image):
     """Improve contrast before OCR using CLAHE on the grayscale channel."""
