@@ -9,8 +9,9 @@ RUN apt-get update \
     && useradd --system --create-home ocr
 
 WORKDIR /srv
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# The exact versions the image was tested with, so a rebuild is the same image.
+COPY requirements.txt constraints.txt ./
+RUN pip install --no-cache-dir -r requirements.txt -c constraints.txt
 COPY app.py gunicorn.conf.py ./
 COPY src ./src
 
